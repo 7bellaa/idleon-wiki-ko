@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         IdleOn Wiki 한글 오버레이 (idleon.wiki KO)
-// @namespace    https://github.com/7bellaa/idleon-guide-kr
-// @version      1.0.1
-// @description  idleon.wiki(MediaWiki) 본문을 실시간 한글 번역해서 위에 얹습니다. 클래스/스킬/탤런트 등 고유명사는 영어 그대로 유지. 페이지 텍스트를 문장 단위로 캐싱.
+// @namespace    https://github.com/7bellaa/idleon-wiki-ko
+// @version      1.1.0
+// @description  idleon.wiki(MediaWiki) 본문을 실시간 한글 번역해서 위에 얹습니다. DeepL(권장) 또는 Google 무료 번역. 클래스/스킬/탤런트 등 고유명사는 영어 그대로 유지. 문장 캐싱.
 // @author       7bellaa
 // @homepageURL  https://github.com/7bellaa/idleon-wiki-ko
 // @downloadURL  https://raw.githubusercontent.com/7bellaa/idleon-wiki-ko/main/idleon-wiki-ko.user.js
@@ -14,6 +14,8 @@
 // @grant        GM_getValue
 // @grant        GM_registerMenuCommand
 // @connect      translate.googleapis.com
+// @connect      api-free.deepl.com
+// @connect      api.deepl.com
 // @run-at       document-idle
 // @noframes
 // ==/UserScript==
@@ -25,32 +27,33 @@
    * 설정
    * ========================================================================= */
   const CFG = {
-    SL: 'en',                 // 원문 언어
-    TL: 'ko',                 // 번역 언어
-    AUTO_RUN: true,           // 페이지 로드 시 자동 번역 (토글로 끄면 기억됨)
-    USE_WIKI_TITLES: true,    // 위키의 모든 문서 제목을 '영어 유지' 고유명사 사전으로 사용
-    BATCH_CHARS: 1400,        // 한 번에 보낼 최대 글자수 (노드 묶음)
-    REQ_DELAY_MS: 120,        // 요청 사이 지연 (레이트리밋 완화)
+    SL: 'en', TL: 'ko',
+    AUTO_RUN: true,
+    USE_WIKI_TITLES: true,
+    GOOGLE_BATCH_CHARS: 1400,  // Google: \n\n 묶음 글자 예산
+    DEEPL_MAX_TEXTS: 45,       // DeepL: 요청당 text 파라미터 수 (최대 50)
+    DEEPL_BATCH_CHARS: 20000,  // DeepL: 요청당 글자 예산
+    REQ_DELAY_MS: 120,
     CONTENT_SEL: '#mw-content-text .mw-parser-output',
     TITLE_SEL: '#firstHeading, .mw-first-heading',
   };
 
+  // 엔진 결정: DeepL 키가 저장돼 있으면 DeepL, 아니면 Google 무료
+  function deeplKey() { return (GM_getValue('deeplKey', '') || '').trim(); }
+  function engineId() { return deeplKey() ? 'deepl' : 'google'; }
+
   /* =========================================================================
-   * 영어로 유지할 고유명사 (curated) — 단어 경계로 매칭, 긴 것 우선
-   * 일반 스탯어(Damage/Accuracy 등)는 한글로 번역되게 두고, 아래는 "이름"만.
+   * 영어로 유지할 고유명사 (curated)
    * ========================================================================= */
   const KEEP_EN_CURATED = [
-    // 플레이 스타일/약어 (term of art) — 본문에 자주 나오는 소문자형도 포함
     'AFK', 'afk', 'Active', 'active', 'Auto', 'Multikill', 'multikill', 'Multi-kill',
     'WIS', 'STR', 'AGI', 'LUK', 'HP', 'MP', 'DEF', 'EXP', 'XP', 'DR',
-    // 클래스/서브클래스
     'Beginner', 'Journeyman', 'Maestro', 'Voidwalker', 'Vman',
     'Warrior', 'Barbarian', 'Squire', 'Blood Berserker', 'Death Bringer',
     'Divine Knight', 'Royal Guardian',
     'Archer', 'Bowman', 'Hunter', 'Siege Breaker', 'Wind Walker',
     'Mage', 'Wizard', 'Shaman', 'Bubonic Conjuror', 'Elemental Sorcerer',
     'Arcane Cultist', 'Beast Master',
-    // 스킬/시스템 (이름)
     'Mining', 'Smithing', 'Chopping', 'Fishing', 'Catching', 'Alchemy',
     'Construction', 'Trapping', 'Worship', 'Cooking', 'Lab', 'Gaming',
     'Breeding', 'Sailing', 'Divinity', 'Sneaking', 'Summoning', 'Farming',
@@ -65,13 +68,10 @@
   ];
 
   /* =========================================================================
-   * 후처리: 사용자 선호 용어 (MT 결과를 한 번 더 다듬음)
-   * - '정확도' -> '명중률'
-   * - '피해'(데미지 명사) -> '데미지'  단, 회피 동사 '피해야/피해서/피했/피하' 는 보호
+   * 후처리(사용자 선호): 정확도->명중률, 피해(데미지 명사)->데미지 (회피동사 보호)
    * ========================================================================= */
   function postFix(s) {
     s = s.replace(/정확도/g, '명중률');
-    // '피해' 뒤에 목적격/주격/부사격 조사·구두점·공백·끝 이 오면 데미지(명사)로 판단
     s = s.replace(/피해(?=(을|를|가|이|는|은|와|과|의|에|도|로|만|,|\.|!|\?|\)|\s|$))/g, '데미지');
     return s;
   }
@@ -81,141 +81,174 @@
    * ========================================================================= */
   const enc = encodeURIComponent;
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  function hash(str) {
-    let h = 5381;
-    for (let i = 0; i < str.length; i++) h = ((h << 5) + h + str.charCodeAt(i)) | 0;
-    return 'k' + (h >>> 0).toString(36);
-  }
+  function xmlEsc(s) { return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+  function xmlUnesc(s) { return s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&'); }
 
-  // 문장 캐시 (보호된 원문 -> 번역결과(placeholder 포함))
+  // 문장 캐시 (엔진별 네임스페이스)
   let CACHE = {};
   try { CACHE = JSON.parse(GM_getValue('tcache', '{}')); } catch (e) { CACHE = {}; }
   let cacheDirty = false;
   function saveCacheSoon() {
-    if (cacheDirty) return;
-    cacheDirty = true;
-    setTimeout(() => {
-      try { GM_setValue('tcache', JSON.stringify(CACHE)); } catch (e) {}
-      cacheDirty = false;
-    }, 1500);
+    if (cacheDirty) return; cacheDirty = true;
+    setTimeout(() => { try { GM_setValue('tcache', JSON.stringify(CACHE)); } catch (e) {} cacheDirty = false; }, 1500);
   }
 
-  /* =========================================================================
-   * Google 무료 번역 호출
-   * ========================================================================= */
-  function gtx(text) {
+  function gmRequest(opts) {
     return new Promise((resolve, reject) => {
-      const url = 'https://translate.googleapis.com/translate_a/single'
-        + `?client=gtx&sl=${CFG.SL}&tl=${CFG.TL}&dt=t&q=${enc(text)}`;
-      GM_xmlhttpRequest({
-        method: 'GET', url, timeout: 20000,
-        onload: (res) => {
-          if (res.status === 429) return reject(new Error('429'));
-          try {
-            const data = JSON.parse(res.responseText);
-            resolve(data[0].map((seg) => seg[0]).join(''));
-          } catch (e) { reject(e); }
-        },
-        onerror: () => reject(new Error('neterr')),
-        ontimeout: () => reject(new Error('timeout')),
-      });
+      GM_xmlhttpRequest(Object.assign({
+        timeout: 20000, onload: resolve,
+        onerror: () => reject(new Error('neterr')), ontimeout: () => reject(new Error('timeout')),
+      }, opts));
     });
   }
 
-  // 레이트리밋 시 1회 백오프 후 재시도
-  async function translateRaw(text) {
-    try { return await gtx(text); }
-    catch (e) {
-      if (String(e.message).includes('429')) { await sleep(1500); return gtx(text); }
-      throw e;
-    }
-  }
-
   /* =========================================================================
-   * 고유명사 사전 + 보호/복원
+   * 고유명사 사전 + 보호
    * ========================================================================= */
   let KEEP_RE = null;
   function buildKeepRegex(terms) {
-    // 긴 것 우선, 중복 제거, 정규식 이스케이프
     const uniq = [...new Set(terms)].filter(Boolean)
       .sort((a, b) => b.length - a.length)
       .map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-    // 영문 단어는 경계 적용. (멀티워드/숫자 포함도 안전하게 처리)
     KEEP_RE = new RegExp('(?<![A-Za-z0-9])(' + uniq.join('|') + ')(?![A-Za-z0-9])', 'g');
   }
 
-  // 텍스트의 고유명사를 placeholder로 치환, 매핑 반환
-  function protect(text) {
+  // Google용: 고유명사 -> __N__ placeholder
+  function protectPH(text) {
     const map = [];
-    if (!KEEP_RE) return { t: text, map };
+    if (!KEEP_RE) return { key: text, map };
     KEEP_RE.lastIndex = 0;
-    const t = text.replace(KEEP_RE, (m) => {
-      const i = map.length; map.push(m); return `__${i}__`;
-    });
-    return { t, map };
+    const key = text.replace(KEEP_RE, (m) => { const i = map.length; map.push(m); return `__${i}__`; });
+    return { key, map };
   }
-  function restore(text, map) {
+  function restorePH(text, map) {
     return text.replace(/__(\d+)__/g, (m, i) => (map[+i] !== undefined ? map[+i] : m));
   }
 
+  // DeepL용: 고유명사 -> <x>term</x> (ignore_tags), 나머지는 XML 이스케이프
+  function protectXML(text) {
+    if (!KEEP_RE) return { key: xmlEsc(text) };
+    let out = '', last = 0, m; KEEP_RE.lastIndex = 0;
+    while ((m = KEEP_RE.exec(text))) {
+      out += xmlEsc(text.slice(last, m.index)) + '<x>' + xmlEsc(m[0]) + '</x>';
+      last = m.index + m[0].length;
+    }
+    out += xmlEsc(text.slice(last));
+    return { key: out };
+  }
+  function stripXML(s) { return xmlUnesc(s.replace(/<\/?x>/g, '')); }
+
+  /* =========================================================================
+   * 엔진별 번역 (입력 keys[] -> 결과[] 동일 순서, 실패는 null)
+   * ========================================================================= */
+  // --- Google 무료 ---
+  async function googleOne(text) {
+    const url = 'https://translate.googleapis.com/translate_a/single'
+      + `?client=gtx&sl=${CFG.SL}&tl=${CFG.TL}&dt=t&q=${enc(text)}`;
+    const res = await gmRequest({ method: 'GET', url });
+    if (res.status === 429) throw new Error('429');
+    const data = JSON.parse(res.responseText);
+    return data[0].map((seg) => seg[0]).join('');
+  }
+  async function googleBatch(keys) {
+    const out = new Array(keys.length).fill(null);
+    let i = 0;
+    while (i < keys.length) {
+      const group = []; let len = 0;
+      while (i < keys.length && (len + keys[i].length + 2 <= CFG.GOOGLE_BATCH_CHARS || !group.length)) {
+        group.push(i); len += keys[i].length + 2; i++;
+      }
+      const joined = group.map((gi) => keys[gi]).join('\n\n');
+      let parts = null;
+      try { parts = (await googleOne(joined)).split('\n\n'); }
+      catch (e) { if (String(e.message).includes('429')) { await sleep(1500); try { parts = (await googleOne(joined)).split('\n\n'); } catch (e2) {} } }
+      if (parts && parts.length === group.length) {
+        group.forEach((gi, k) => { out[gi] = parts[k].trim(); });
+      } else {
+        for (const gi of group) { try { out[gi] = (await googleOne(keys[gi])).trim(); } catch (e) {} await sleep(CFG.REQ_DELAY_MS); }
+      }
+      await sleep(CFG.REQ_DELAY_MS);
+    }
+    return out;
+  }
+
+  // --- DeepL ---
+  async function deeplReq(texts) {
+    const key = deeplKey();
+    const host = key.endsWith(':fx') ? 'https://api-free.deepl.com' : 'https://api.deepl.com';
+    const body = ['source_lang=EN', 'target_lang=KO', 'tag_handling=xml', 'ignore_tags=x', 'outline_detection=0'];
+    texts.forEach((t) => body.push('text=' + enc(t)));
+    const res = await gmRequest({
+      method: 'POST', url: host + '/v2/translate',
+      headers: { 'Authorization': 'DeepL-Auth-Key ' + key, 'Content-Type': 'application/x-www-form-urlencoded' },
+      data: body.join('&'),
+    });
+    if (res.status === 403) throw new Error('DeepL 키 오류(403)');
+    if (res.status === 456) throw new Error('DeepL 무료 한도 초과(456)');
+    if (res.status !== 200) throw new Error('DeepL HTTP ' + res.status);
+    return JSON.parse(res.responseText).translations.map((t) => t.text);
+  }
+  async function deeplBatch(keys) {
+    const out = new Array(keys.length).fill(null);
+    let i = 0, fatal = null;
+    while (i < keys.length && !fatal) {
+      const group = []; let len = 0;
+      while (i < keys.length && group.length < CFG.DEEPL_MAX_TEXTS
+        && (len + keys[i].length <= CFG.DEEPL_BATCH_CHARS || !group.length)) {
+        group.push(i); len += keys[i].length; i++;
+      }
+      try {
+        const tr = await deeplReq(group.map((gi) => keys[gi]));
+        group.forEach((gi, k) => { out[gi] = tr[k]; });
+      } catch (e) {
+        fatal = e.message; // 키/한도 오류면 중단
+      }
+      await sleep(CFG.REQ_DELAY_MS);
+    }
+    if (fatal) throw new Error(fatal);
+    return out;
+  }
+
+  /* =========================================================================
+   * 위키 문서 제목 사전
+   * ========================================================================= */
   async function loadWikiTitles() {
     if (!CFG.USE_WIKI_TITLES) return [];
-    const cached = GM_getValue('wikiTitles', null);
-    const ts = GM_getValue('wikiTitlesTs', 0);
-    if (cached && (Date.now() - ts) < 7 * 864e5) {
-      try { return JSON.parse(cached); } catch (e) {}
-    }
-    // 메인 네임스페이스 모든 문서 제목 수집 (paginated)
-    const titles = [];
-    let cont = '';
+    const cached = GM_getValue('wikiTitles', null), ts = GM_getValue('wikiTitlesTs', 0);
+    if (cached && (Date.now() - ts) < 7 * 864e5) { try { return JSON.parse(cached); } catch (e) {} }
+    const titles = []; let cont = '';
     try {
       for (let guard = 0; guard < 30; guard++) {
-        const url = '/api.php?action=query&list=allpages&apnamespace=0&aplimit=500&format=json'
+        const url = location.origin + '/api.php?action=query&list=allpages&apnamespace=0&aplimit=500&format=json'
           + (cont ? `&apcontinue=${enc(cont)}` : '');
-        const res = await new Promise((rs, rj) => GM_xmlhttpRequest({
-          method: 'GET', url: location.origin + url, timeout: 20000,
-          onload: rs, onerror: rj, ontimeout: rj,
-        }));
+        const res = await gmRequest({ method: 'GET', url });
         const d = JSON.parse(res.responseText);
         (d.query.allpages || []).forEach((p) => titles.push(p.title));
         if (d.continue && d.continue.apcontinue) cont = d.continue.apcontinue; else break;
       }
-      GM_setValue('wikiTitles', JSON.stringify(titles));
-      GM_setValue('wikiTitlesTs', Date.now());
-    } catch (e) { /* 실패 시 curated 만 사용 */ }
+      GM_setValue('wikiTitles', JSON.stringify(titles)); GM_setValue('wikiTitlesTs', Date.now());
+    } catch (e) {}
     return titles;
   }
-
-  // 위키 제목 중 '번역하면 안 되는 고유명사'만 골라냄 (너무 흔한 단어 제외)
-  const TITLE_DENY = new Set([
-    'Damage', 'Accuracy', 'Defence', 'Defense', 'Health', 'Speed', 'Power',
-    'Efficiency', 'Experience', 'Drop', 'Quest', 'Quests', 'Build', 'Builds',
-    'Guide', 'Class', 'Classes', 'Skill', 'Skills', 'Boss', 'Money', 'Shop',
-    'Map', 'Maps', 'Item', 'Items', 'Pet', 'Pets', 'Recipe', 'Recipes',
-  ]);
+  const TITLE_DENY = new Set(['Damage', 'Accuracy', 'Defence', 'Defense', 'Health', 'Speed', 'Power',
+    'Efficiency', 'Experience', 'Drop', 'Quest', 'Quests', 'Build', 'Builds', 'Guide', 'Class',
+    'Classes', 'Skill', 'Skills', 'Boss', 'Money', 'Shop', 'Map', 'Maps', 'Item', 'Items', 'Pet',
+    'Pets', 'Recipe', 'Recipes']);
   function filterTitles(titles) {
-    return titles.filter((t) => {
-      if (t.length < 3 || t.length > 40) return false;
-      if (/[:#/]/.test(t)) return false;          // 네임스페이스/서브페이지 제외
-      if (TITLE_DENY.has(t)) return false;
-      if (/^\d+$/.test(t)) return false;
-      return true;
-    });
+    return titles.filter((t) => t.length >= 3 && t.length <= 40 && !/[:#/]/.test(t)
+      && !TITLE_DENY.has(t) && !/^\d+$/.test(t));
   }
 
   /* =========================================================================
    * 텍스트 노드 수집
    * ========================================================================= */
   const SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'CODE', 'PRE', 'KBD', 'TEXTAREA', 'NOSCRIPT', 'SAMP']);
-  const original = new Map(); // node -> 원문 텍스트
-
+  const original = new Map();
   function shouldSkip(node) {
     let el = node.parentElement;
     while (el) {
       if (SKIP_TAGS.has(el.tagName)) return true;
-      if (el.classList && (el.classList.contains('no-translate')
-        || el.classList.contains('mw-editsection')
-        || el.classList.contains('mw-jump-link'))) return true;
+      if (el.classList && (el.classList.contains('no-translate') || el.classList.contains('mw-editsection') || el.classList.contains('mw-jump-link'))) return true;
       if (el.getAttribute && el.getAttribute('translate') === 'no') return true;
       el = el.parentElement;
     }
@@ -224,18 +257,15 @@
   function meaningful(text) {
     const t = text.trim();
     if (t.length < 2) return false;
-    // 한글 이미 있음 -> 스킵 / 숫자·기호·영문약어만 -> 스킵
     if (/[가-힣]/.test(t)) return false;
     if (!/[A-Za-z]/.test(t)) return false;
     if (/^[A-Z0-9 ./%+\-:,()]+$/.test(t) && t.length <= 6) return false;
     return true;
   }
-
   function collectNodes(root) {
     const out = [];
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
-      acceptNode: (n) => (meaningful(n.nodeValue) && !shouldSkip(n))
-        ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT,
+      acceptNode: (n) => (meaningful(n.nodeValue) && !shouldSkip(n)) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT,
     });
     let n; while ((n = walker.nextNode())) out.push(n);
     return out;
@@ -244,15 +274,14 @@
   /* =========================================================================
    * 번역 실행
    * ========================================================================= */
-  let translating = false;
-  let translated = false;
+  let translating = false, translated = false;
 
   async function translatePage() {
     if (translating) return;
     translating = true;
-    setStatus('번역 준비 중…');
+    const eng = engineId();
+    setStatus(`번역 준비 중… (${eng === 'deepl' ? 'DeepL' : 'Google'})`);
 
-    // 고유명사 사전 구성
     const titles = filterTitles(await loadWikiTitles());
     buildKeepRegex([...KEEP_EN_CURATED, ...titles]);
 
@@ -264,83 +293,69 @@
     let nodes = [];
     roots.forEach((r) => { nodes = nodes.concat(collectNodes(r)); });
 
-    // 노드별 보호 처리 + 작업목록 구성
+    const protect = eng === 'deepl' ? protectXML : protectPH;
     const work = nodes.map((node) => {
       if (!original.has(node)) original.set(node, node.nodeValue);
-      const src = original.get(node);
-      const { t, map } = protect(src.replace(/\s+/g, ' ').trim());
-      return { node, src, key: t, map };
+      const src = original.get(node).replace(/\s+/g, ' ').trim();
+      const p = protect(src);
+      return { node, key: p.key, map: p.map, ck: eng + '|' + p.key };
     });
 
-    // 캐시 미스만 모아서 배치 번역
-    const misses = [];
-    for (const w of work) if (CACHE[w.key] === undefined) misses.push(w);
+    // 캐시 미스만 추려서 엔진 번역
+    const missIdx = [], missKeys = [];
+    work.forEach((w, i) => { if (CACHE[w.ck] === undefined) { missIdx.push(i); missKeys.push(w.key); } });
 
-    let done = 0;
-    const batches = [];
-    let cur = [], curLen = 0;
-    for (const w of misses) {
-      if (curLen + w.key.length + 2 > CFG.BATCH_CHARS && cur.length) { batches.push(cur); cur = []; curLen = 0; }
-      cur.push(w); curLen += w.key.length + 2;
-    }
-    if (cur.length) batches.push(cur);
-
-    for (let bi = 0; bi < batches.length; bi++) {
-      const batch = batches[bi];
-      const joined = batch.map((w) => w.key).join('\n\n');
-      let outParts;
+    if (missKeys.length) {
       try {
-        const res = await translateRaw(joined);
-        outParts = res.split('\n\n');
-      } catch (e) { outParts = null; }
-
-      if (outParts && outParts.length === batch.length) {
-        batch.forEach((w, i) => { CACHE[w.key] = outParts[i].trim(); });
-      } else {
-        // 분할 실패 -> 노드별 개별 번역 폴백
-        for (const w of batch) {
-          try { CACHE[w.key] = (await translateRaw(w.key)).trim(); }
-          catch (e) { CACHE[w.key] = null; }
-          await sleep(CFG.REQ_DELAY_MS);
+        let res;
+        // 진행 표시를 위해 청크 단위로 (엔진 함수가 내부 청크하지만 카운터용으로 분할)
+        const batchFn = eng === 'deepl' ? deeplBatch : googleBatch;
+        const CHUNK = eng === 'deepl' ? CFG.DEEPL_MAX_TEXTS : 30;
+        res = new Array(missKeys.length);
+        for (let s = 0; s < missKeys.length; s += CHUNK) {
+          const slice = missKeys.slice(s, s + CHUNK);
+          const r = await batchFn(slice);
+          for (let k = 0; k < r.length; k++) res[s + k] = r[k];
+          setStatus(`번역 중… ${Math.min(s + CHUNK, missKeys.length)}/${missKeys.length} (${eng === 'deepl' ? 'DeepL' : 'Google'})`);
         }
+        missIdx.forEach((wi, k) => { CACHE[work[wi].ck] = res[k]; });
+        saveCacheSoon();
+      } catch (e) {
+        setStatus('오류: ' + e.message, true);
+        translating = false;
+        return;
       }
-      done += batch.length;
-      setStatus(`번역 중… ${Math.min(done, misses.length)}/${misses.length}`);
-      saveCacheSoon();
-      await sleep(CFG.REQ_DELAY_MS);
     }
 
-    // 적용
+    const finalize = eng === 'deepl'
+      ? (tr) => postFix(stripXML(tr))
+      : (tr, w) => postFix(restorePH(tr, w.map));
     for (const w of work) {
-      const tr = CACHE[w.key];
-      if (tr) w.node.nodeValue = postFix(restore(tr, w.map));
+      const tr = CACHE[w.ck];
+      if (tr) w.node.nodeValue = finalize(tr, w);
     }
     saveCacheSoon();
     translated = true;
-    setStatus('한글', false, true);
+    setStatus((eng === 'deepl' ? 'DeepL ✓' : 'Google ✓'), false, true);
     translating = false;
   }
 
   function showOriginal() {
     for (const [node, txt] of original) node.nodeValue = txt;
-    translated = false;
-    setStatus('EN', false, true);
+    translated = false; setStatus('EN', false, true);
   }
 
   /* =========================================================================
-   * UI (토글 버튼 + 상태)
+   * UI
    * ========================================================================= */
   let btn, statusEl;
   function buildUI() {
     const box = document.createElement('div');
-    box.style.cssText = 'position:fixed;right:14px;bottom:14px;z-index:99999;'
-      + 'font:600 13px/1.2 system-ui,sans-serif;display:flex;gap:8px;align-items:center;';
+    box.style.cssText = 'position:fixed;right:14px;bottom:14px;z-index:99999;font:600 13px/1.2 system-ui,sans-serif;display:flex;gap:8px;align-items:center;';
     statusEl = document.createElement('span');
-    statusEl.style.cssText = 'background:#222;color:#eee;padding:6px 10px;border-radius:8px;'
-      + 'box-shadow:0 2px 8px rgba(0,0,0,.3);max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
+    statusEl.style.cssText = 'background:#222;color:#eee;padding:6px 10px;border-radius:8px;box-shadow:0 2px 8px rgba(0,0,0,.3);max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
     btn = document.createElement('button');
-    btn.style.cssText = 'background:#5b3fd9;color:#fff;border:0;padding:8px 14px;border-radius:8px;'
-      + 'cursor:pointer;box-shadow:0 2px 8px rgba(0,0,0,.3);';
+    btn.style.cssText = 'background:#5b3fd9;color:#fff;border:0;padding:8px 14px;border-radius:8px;cursor:pointer;box-shadow:0 2px 8px rgba(0,0,0,.3);';
     btn.textContent = '한글로';
     btn.onclick = () => {
       if (translating) return;
@@ -349,20 +364,24 @@
     };
     box.appendChild(statusEl); box.appendChild(btn);
     document.body.appendChild(box);
-    setStatus('대기');
+    setStatus(engineId() === 'deepl' ? 'DeepL 준비됨' : 'Google(무료) · DeepL 키 입력 권장');
   }
   function setStatus(msg, isErr, brief) {
     if (!statusEl) return;
-    statusEl.textContent = msg;
+    statusEl.textContent = msg; statusEl.style.opacity = '1';
     statusEl.style.background = isErr ? '#a33' : '#222';
-    if (brief) setTimeout(() => { if (statusEl) statusEl.style.opacity = '0.0'; statusEl && (statusEl.style.transition = 'opacity .6s'); }, 1200);
-    else if (statusEl) statusEl.style.opacity = '1';
+    if (brief) setTimeout(() => { if (statusEl) { statusEl.style.transition = 'opacity .6s'; statusEl.style.opacity = '0'; } }, 1400);
   }
 
   /* =========================================================================
-   * 메뉴 명령
+   * 메뉴
    * ========================================================================= */
-  GM_registerMenuCommand('이 페이지 한글 번역', () => translatePage().then(() => btn && (btn.textContent = '원문(EN)')));
+  GM_registerMenuCommand('DeepL API 키 입력/변경', () => {
+    const cur = deeplKey();
+    const v = prompt('DeepL API 키를 입력하세요 (무료 키는 끝이 :fx). 비우면 Google 무료로 돌아갑니다.', cur);
+    if (v !== null) { GM_setValue('deeplKey', v.trim()); alert('저장됨. 페이지를 새로고침하면 적용됩니다.\n엔진: ' + (v.trim() ? 'DeepL' : 'Google')); }
+  });
+  GM_registerMenuCommand('이 페이지 번역', () => translatePage().then(() => btn && (btn.textContent = '원문(EN)')));
   GM_registerMenuCommand('원문(EN) 보기', showOriginal);
   GM_registerMenuCommand('번역 캐시 비우기', () => { CACHE = {}; GM_setValue('tcache', '{}'); alert('번역 캐시를 비웠습니다.'); });
   GM_registerMenuCommand('위키 제목 사전 갱신', () => { GM_setValue('wikiTitlesTs', 0); alert('다음 번역 시 위키 문서 제목 사전을 새로 받습니다.'); });
@@ -371,9 +390,5 @@
    * 시작
    * ========================================================================= */
   buildUI();
-  const autorun = GM_getValue('autorun', CFG.AUTO_RUN);
-  if (autorun) {
-    btn.textContent = '원문(EN)';
-    translatePage();
-  }
+  if (GM_getValue('autorun', CFG.AUTO_RUN)) { btn.textContent = '원문(EN)'; translatePage(); }
 })();
