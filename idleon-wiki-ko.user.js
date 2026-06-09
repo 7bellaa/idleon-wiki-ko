@@ -1,13 +1,14 @@
 // ==UserScript==
 // @name         IdleOn Wiki 한글 오버레이 (idleon.wiki KO)
 // @namespace    https://github.com/7bellaa/idleon-guide-kr
-// @version      1.0.0
+// @version      1.0.1
 // @description  idleon.wiki(MediaWiki) 본문을 실시간 한글 번역해서 위에 얹습니다. 클래스/스킬/탤런트 등 고유명사는 영어 그대로 유지. 페이지 텍스트를 문장 단위로 캐싱.
 // @author       7bellaa
 // @homepageURL  https://github.com/7bellaa/idleon-wiki-ko
 // @downloadURL  https://raw.githubusercontent.com/7bellaa/idleon-wiki-ko/main/idleon-wiki-ko.user.js
 // @updateURL    https://raw.githubusercontent.com/7bellaa/idleon-wiki-ko/main/idleon-wiki-ko.user.js
-// @match        https://idleon.wiki/*
+// @match        *://idleon.wiki/*
+// @match        *://*.idleon.wiki/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_setValue
 // @grant        GM_getValue
